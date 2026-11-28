@@ -1,4 +1,4 @@
-# 给模型掐秒表 · 造物手记 VOL.23
+# 给模型掐秒表 · 造物手记 VOL.25
 
 线上：<https://starrysea1412.github.io/token-speedometer/>
 
