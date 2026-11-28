@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"/>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%229%22 fill=%22%23faf9f3%22 stroke=%22%23333e48%22 stroke-width=%221.6%22/%3E%3Cpath d=%22M12 13 L16 8.5%22 stroke=%22%23b5482a%22 stroke-width=%221.8%22 stroke-linecap=%22round%22/%3E%3C/svg%3E"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<meta name="description" content="造物手记 VOL.23 · 给模型掐秒表——token/s 的三个口径、prefill 与 decode 的两副脾气、批处理取舍与看不见的 reasoning token。15,287 行真实日志 + 当夜流式实测，九段确定性小样。"/>
+<title>给模型掐秒表 · 造物手记 VOL.23</title>
+<link rel="stylesheet" href="style.css"/>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+<div class="wrap">
+<header class="masthead">
+  <div class="brand"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="13" r="9" stroke="#2a3138" stroke-width="1.6"/><path d="M12 13 L16 8.5" stroke="#b5482a" stroke-width="1.8" stroke-linecap="round"/></svg></span>造物手记 <small>VOL.23</small></div>
+  <nav class="edition"><span class="pack"><span class="pack-dot"></span>目录 ↓</span></nav>
+</header>
+
+<section class="hero">
+  <div>
+    <p class="eyebrow"><span>SPEEDOMETER / 推理测速</span>BOARD 23 · 2026.11 · FIELD NOTES · 15,287 行真实日志的走查</p>
+    <h1>给模型<em>掐秒表</em><span class="sub">同一个请求，三个速度：聚合 31.5、生成 79.3、吐字 84.3——每一个都对，每一个都不是同一个东西。</span></h1>
+    <div class="dek-wrap">
+      <p class="dek-tag">FIELD NOTES</p>
+      <p class="dek">「45 tokens/s」这种数字，本篇不引用任何一条厂商宣传。全部标本来自两处：你网关日志里 <b>15,287 行真实请求</b>（含 TTFT、总时长、token 数、缓存命中），以及发布当晚对活渠道发起的 <b>7 发流式实测</b>（含一条逐 chunk 时间戳的完整时间线）。读与写为什么是两副脾气、批处理交换了什么、看不见的思考怎么计时计费——九段互动全部确定性重放，复现不需要烧一分钱额度。</p>
+    </div>
+    <div class="hero-meta">
+      <span class="pill">TTFT 中位 <b>17.7s</b> vs 解码中位 <b>188 t/s</b></span>
+      <span class="pill">同提示词四发 <b>首发差 3.4 倍</b></span>
+      <span class="pill">中文 <b>0.89 字/token</b>（GLM 实测）</span>
+      <span class="pill">口径核对到 <b>Rust/TS 源码行</b></span>
+    </div>
+  </div>
+  <figure class="art">
+    <div class="screen"><div class="screen-img"><img src="assets/hero.webp" alt="秒表与 token 时间带插画" loading="eager"/></div>
+      <div class="tc-bar"><span class="tc">FIG. COVER · 秒表、token 与一条被分成三段的时间带</span><span>INK &amp; GOUACHE / 2026</span></div>
+    </div>
+    <figcaption><span><b>FIG. COVER</b> 插画经画境 MCP 生成，是主题图不是数据图——数据都在下面的时间线里。</span><span>GPT 系模型</span></figcaption>
+  </figure>
+</section>
+
+<section class="stats"><div class="stats-inner">
+  <div class="stat"><b>07<span>章</span></b><small>一条时间线走到底</small></div>
+  <div class="stat"><b>09<span>段互动</span></b><small>全部确定性重放</small></div>
+  <div class="stat"><b>15,287<span>行</span></b><small>网关日志 · 真实请求</small></div>
+  <div class="stat"><b>0<span>个</span></b><small>引用的厂商宣传速度</small></div>
+</div></section>
+
+<section class="opening">
+  <div class="jd-card">
+    <p class="jd-tag">本篇提要 · FIELD NOTES</p>
+    <p class="jd-text">测模型速度这件事，坑不在工具，在<b>口径</b>。网页上逐字蹦出的「每秒字数」和 API 报的 token/s 对不上；同一句提示词重发四遍，首发延迟差 3.4 倍；一个解码 188 t/s 的模型，跑完一整轮只剩 18.4 t/s 的均速；还有一批你看不见的思考 token，照计时、照计费。每一件都让人怀疑自己拿错了秒表——其实秒表没错，错的是把三个速度当成了一个。</p>
+    <p class="jd-note">本篇沿一条真实的流式时间线走七站：先数清楚 token（它不是字），再掐表分出三个速度，然后拆 prefill 与 decode 的两副脾气，看批处理交换了什么、草稿模型怎么抢跑，翻一翻看不见的 reasoning 账本，最后给出自己动手掐表的完整方法论。</p>
+    <ul class="jd-list">
+      <li><i>标本</i>cc-switch 网关日志 proxy_request_logs 表 15,287 行（2026-11-01 至 11-26，codex 与 dsh 双会话源，全部 status 200）</li>
+      <li><i>实测</i>2026-11-28 当夜，kuaipao 渠道 glm-5.3-flash 流式实测 7 发：count-1～4、bigctx-1～2、3 发分词秤校准；其中 1 发被 403 掐断、1 发烧穿 max_tokens，均为原样记录</li>
+      <li><i>口径</i>first_token_ms 核对到 cc-switch response_processor.rs:385 注释与 dsh event-projection.ts:167 源码；TTFT/TPOT 定义引 Databricks 推理工程页原文</li>
+      <li><i>确定性</i>九段小样无随机：时间线逐 chunk 照抄实录，公式算式摊在明面上，全部可重置重放</li>
+    </ul>
+  </div>
+  <p class="lead">你盯着屏幕上逐字蹦出的回答，觉得模型吐字挺快；翻开 API 账单和日志，另一个数字在等你。这篇不急着给结论——先把「一个 token」数清楚，因为后面每一站的速度，单位都建立在它上面。</p>
+  <nav class="toc-head"><span>CONTENTS · 七站</span><span>TOKEN → CLOCK → PREFILL → CEILING → BATCH → LEDGER → METER</span></nav>
+  <div class="toc">
+    <a href="#ch1"><i>01</i><span>数清楚<small>token 不是字：0.89 字/token 的实测，与 761&ne;766 的切片</small></span></a>
+    <a href="#ch2"><i>02</i><span>掐秒表<small>TTFT、生成速度、聚合速度——三个数字各说各的话</small></span></a>
+    <a href="#ch3"><i>03</i><span>读比写快<small>prefill 并排搬，KV cache 按行收房租</small></span></a>
+    <a href="#ch4"><i>04</i><span>写的天花板<small>解码是搬权重：带宽 ÷ 字节数 = 速度</small></span></a>
+    <a href="#ch5"><i>05</i><span>人多力量大<small>batch 抬吞吐、压延迟，Orca 换了个调度粒度</small></span></a>
+    <a href="#ch6"><i>06</i><span>看不见的 token<small>reasoning 照计时照计费：898 个隐形 token 烧穿预算</small></span></a>
+    <a href="#ch7"><i>07</i><span>自己掐表<small>分段公式、百分位数、假流检测——与当夜的渠道墓地</small></span></a>
+    <a href="#cheat"><i>↳</i><span>速查卡<small>如果只带走七句</small></span></a>
+  </div>
+</section>
+
+<article class="chapter" id="ch1">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>01</b>TOKEN</div>
+  <div class="ch-title"><h2>数清楚：token 不是字</h2><p>所有速度的单位都叫 token，但中文一个字、英文一个词、一行代码，折成 token 的汇率完全不同——汇率不对，后面的秒表全是错账。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">先纠正一个最常见的默认假设：token 不是「一个字」，也不是「一个词」。它是分词器（tokenizer）词典里的一个条目。同一个词在不同模型的词典里可能被切成不同份数；同一句话用中文写和用英文写，token 数能差出一倍以上。所以「每秒 50 个 token」这句 Before 你能感受它有多快，得先知道这 50 个 token 大概是多少字。</p>
+  <h3>01.1 · 汇率实测：0.89、0.47、1.95</h3>
+  <p>2026-11-28 当夜，本篇向活渠道（kuaipao · glm-5.3-flash）发了三段固定文本，用返回的 <code>usage.prompt_tokens</code> 反推汇率——不看任何文档，只认计量结果：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>文本类型</th><th>字符数</th><th>usage.prompt_tokens</th><th>折算</th><th>一句话结论</th></tr></thead>
+    <tbody>
+      <tr><td>中文叙述（50 字）</td><td class="num">50</td><td class="num">56</td><td class="num">0.89 字/token</td><td>一个汉字 &asymp; 1.1 个 token，比「一字一 token」略贵</td></tr>
+      <tr><td>英文叙述（176 字符）</td><td class="num">176</td><td class="num">372</td><td class="num">0.47 字符/token</td><td>&asymp; 每 token 2.1 个字母，约三分之一到半个单词</td></tr>
+      <tr><td>Python 代码（179 字符）</td><td class="num">179</td><td class="num">92</td><td class="num">1.95 字符/token</td><td>代码最「划算」：缩进和关键字都是高频整块</td></tr>
+    </tbody>
+  </table></div>
+  <p>三条实测合起来是一句工程常识：同样的一段内容，<b>英文消耗的 token 大约是中文的两倍以上</b>，而代码比中英文都省。这直接换算成两件事：计费（token 单价乘以 token 数）和等待（后面每一站的速度都以 token 为单位）。厂商页面上「1 token &asymp; 0.75 个英文单词」这类说法是英文词典下的经验值，套到中文上会系统性低估——低估多少，互动 01 用上面的实测汇率现场算给你看。</p>
+  <div class="demo" id="d1">
+    <div class="demo-head"><span class="demo-tag">互动 01</span><span class="demo-title">分词秤 · 用实测汇率折算 token<span class="hint">选一种文本类型，看它折成多少 token</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d1-chips">
+        <button class="chip on" data-kind="zh">中文叙述（实测 50 字）</button>
+        <button class="chip" data-kind="en">英文叙述（实测 176 字符）</button>
+        <button class="chip" data-kind="code">Python 代码（实测 179 字符）</button>
+        <button class="chip" data-kind="mix">混合一句（现场折算）</button>
+      </div>
+      <div class="readout" id="d1-readout"></div>
+      <div class="scalebar" id="d1-bar"></div>
+      <p class="hintline">色块按 token 数等比展开：红=中文段、绿=英文段、琥珀=代码段。悬停无交互，纯比例展示。</p>
+    </div>
+    <div class="demo-foot">确定性：token 数 = 字符数 ÷ 实测汇率，四舍五入到整数；三条汇率来自 2026-11-28 三次真实请求的 usage.prompt_tokens（56/372/92）。「混合」按字符类别分段套用对应汇率，是近似模型——真分词器按词典切，本秤只对齐总量。值得看的坑：中文那格比 1 还小，意味着「一字一 token」的直觉在 GLM 词典下反而低估。</div>
+  </div>
+  <h3>01.2 · 流式接口里，chunk 也不等于 token</h3>
+  <p>数清 token 之后还有第二层坑：网络传输的单位是 SSE chunk，它和 token 也不是一回事。实测那条时间线（第二章的主角）共收到 <b>761 个内容 chunk</b>，而同一请求的 <code>usage.completion_tokens</code> 写着 <b>766</b>——差 5 个，因为网关聚合过 chunk，也因为流末尾还有一个专门送账单的特殊块。Azure OpenAI 的内容过滤文档把这事写得很直白（原文）：</p>
+  <div class="pull">「Content is evaluated against the guardrail policy before it's returned to the application, so it <b>arrives in buffered content chunks</b> rather than token by token.」—— Azure OpenAI · Content Streaming 文档</div>
+  <p>而 OpenAI 协议里 <code>stream_options.include_usage</code> 的官方行为更进一步：账单块的 <code>choices</code> 恒为<b>空数组</b>——如果你写的计数器把「收到一个 chunk」当成「模型吐了一个 token」，这个空块要么让你多数一次，要么让你的解析器当场 KeyError。所以正经测速只认两处：逐字统计交给分词器不现实，<b>总量以 usage 为准，逐 chunk 只用来记时间戳</b>。互动 02 把那 761 个 chunk 按到达顺序重放一遍，你可以亲眼看着「chunk 计数」和「usage 计数」各自走到自己的终点。</p>
+  <div class="demo" id="d2">
+    <div class="demo-head"><span class="demo-tag">互动 02</span><span class="demo-title">流量切片机 · chunk 计数 vs usage 计数<span class="hint">重放 761 个真实 chunk 的到达序列</span></span></div>
+    <div class="demo-body">
+      <div class="controls"><div class="ctl-btn"><button class="run" id="d2-run">开始重放</button><button class="ghost" id="d2-reset">重置</button></div>
+      <div class="ctl"><label>重放速度 <b id="d2-speedlab">20×</b></label><select id="d2-speed"><option value="60">1×</option><option value="12" selected>5×</option><option value="3" selected>20×</option><option value="1">60×</option></select></div></div>
+      <div class="msr-log" id="d2-log"><span class="sys">等待重放…… 761 个 chunk 已按实录时间戳排好队。</span></div>
+      <div class="readout" id="d2-readout"><span>chunk 计数 <b>0</b></span><span>usage 计数 <b>0 → 766</b></span><span>耗时 <b>0.0s</b> / 24.3s</span></div>
+    </div>
+    <div class="demo-foot">确定性：761 个 [毫秒，类型，字符数] 三元组逐个照抄 2026-11-28 count-1 实录，间隔可加速但顺序与相对间隔不变；usage=766 来自同请求返回。值得看的是结尾：第 762 个事件是空 choices 的账单块——chunk 与 token 两个计数在此对账失败，才是常态。</div>
+  </div>
+  <div class="pull"><b>经典追问：为什么不直接数 SSE chunk 就行？</b>因为 chunk 是「网络包裹」不是「计量单位」。同一句回复，网关心情好一个 chunk 塞一个 token，忙起来塞三五个，Azure 这类带过滤的管道甚至会攒成大块再发；账单块又是空的。数 chunk 得到的是「网络事件数」，只有 usage 才是「计量结果」——正确姿势是：<b>速度从时间戳来，总量从 usage 来，两者绝不通融</b>。</div>
+</div>
+</article>
+
+<article class="chapter" id="ch2">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>02</b>CLOCK</div>
+  <div class="ch-title"><h2>掐秒表：一个速度不是三个速度</h2><p>同一条流式请求里同时存在三个速度：从发车到首字的首发延迟、吐字期的生成速度、摊到全程的聚合速度。混淆它们的代价，是把排队当卡顿、把等待当慢。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">2026-11-28 22:53，本篇向 kuaipao 渠道发了一句「从 1 数到 300」。这是一条被逐 chunk 记录下来的真实请求，我们把它的完整生命线摊开：</p>
+  <div class="fig"><div class="frame">
+    <svg viewBox="0 0 900 150" role="img" aria-label="一条请求的时间线分解图">
+      <rect x="20" y="52" width="288" height="34" fill="#5b646b"/>
+      <rect x="308" y="52" width="36" height="34" fill="#a8842c"/>
+      <rect x="344" y="52" width="536" height="34" fill="#2f8e6b"/>
+      <text x="164" y="72" text-anchor="middle" fill="#f6f8f5" font-size="12" font-family="monospace">连接 + 排队 + prefill</text>
+      <text x="326" y="70" fill="#f6f8f5" font-size="9" font-family="monospace" transform="rotate(90 326 70)"> </text>
+      <text x="362" y="66" fill="#f6f8f5" font-size="11" font-family="monospace">reasoning 1.8s</text>
+      <text x="612" y="72" text-anchor="middle" fill="#f6f8f5" font-size="12" font-family="monospace">吐字 decode 7.9s</text>
+      <line x1="20" y1="100" x2="880" y2="100" stroke="#b7b5a6" stroke-width="1"/>
+      <line x1="308" y1="96" x2="308" y2="112" stroke="#b53a22" stroke-width="1.5"/>
+      <line x1="344" y1="96" x2="344" y2="112" stroke="#a8842c" stroke-width="1.5"/>
+      <text x="308" y="126" text-anchor="middle" fill="#4d565e" font-size="11" font-family="monospace">t=14.65s 首 chunk</text>
+      <text x="344" y="140" text-anchor="middle" fill="#4d565e" font-size="11" font-family="monospace">t=16.43s 首可见字</text>
+      <text x="880" y="126" text-anchor="end" fill="#4d565e" font-size="11" font-family="monospace">t=24.31s 收账单 usage=766 tok</text>
+      <text x="20" y="30" fill="#2a3138" font-size="13" font-family="monospace">count-1 · kuaipao glm-5.3-flash · 2026-11-28 22:53 · 全程 24.31s</text>
+    </svg>
+  </div><figcaption><span><b>FIG. A</b> 一条真实请求的墙钟时间分解：前 60% 的墙钟里，用户一个字都没看到。</span><span>数据：verify/timelines.json · 逐 chunk 实录</span></figcaption></div>
+  <figure class="fig"><div class="frame"><div class="screen-img"><img src="assets/stopwatch-loop.gif" alt="秒表扫过 token 方块的循环动画" loading="lazy"/></div></div>
+  <figcaption><span><b>动图 · 秒针扫过每个 token 方块，依次点亮再归零</b>——12 帧分镜循环，它是温度计，不是数据。</span><span>画境组装 · 12 帧 / 1.3s</span></figcaption></figure>
+  <h3>02.1 · 三个速度，三条公式</h3>
+  <p>Databricks 的推理工程页把口径写得最干净（原文）：TTFT 是「用户提交请求后到开始看到输出的时间」，TPOT 是「为每个用户生成一个输出 token 的耗时」，总时延公式是 <b>latency = TTFT + TPOT × 输出 token 数</b>。套到这条真实请求上，三个速度立刻分家：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>速度</th><th>公式（用本条请求代入）</th><th>结果</th><th>它回答什么问题</th></tr></thead>
+    <tbody>
+      <tr><td><b>聚合速度</b></td><td class="num">766 tok ÷ 24.31s（全程）</td><td class="num">31.5 t/s</td><td>这轮一共花了多久？</td></tr>
+      <tr><td><b>生成速度</b></td><td class="num">766 tok ÷ 9.66s（首 delta 起）</td><td class="num">79.3 t/s</td><td>模型吐字有多快？</td></tr>
+      <tr><td><b>首发延迟 TTFT</b></td><td class="num">14.65s（首 chunk）/ 16.43s（首可见字）</td><td class="num">—</td><td>按下回车后等多久？</td></tr>
+    </tbody>
+  </table></div>
+  <p>三个数字都对，因为它们的分母不同。把 31.5 报成「模型速度」是错的——那一半以上的墙钟里模型还没开始吐字，你在等排队、等读入、等思考。把 79.3 报成「等多久」也是错的——哪怕 300 t/s 的火箭模型，首发排队 15 秒，第一条消息的体验也是慢的。Nielsen 1993 年那三条老阈值（原文）至今没变：「0.1 second is about the limit for having the user feel that the system is reacting instantaneously」，1 秒是思路不中断的上限，10 秒是注意力上限——<b>TTFT 直接踩在这三条线上，生成速度反而踩不到</b>。</p>
+  <div class="demo" id="d3">
+    <div class="demo-head"><span class="demo-tag">互动 03</span><span class="demo-title">计速器 · 重放一条真实时间线<span class="hint">看三个速度怎么在同一请求里分家</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d3-tl"><button class="chip on" data-tl="count1">count-1（短提示 · TTFT 14.65s）</button><button class="chip" data-tl="bigctx1">bigctx-1（6,646 tok 上下文 · TTFT 6.37s）</button></div>
+      <div class="controls"><div class="ctl"><label>重放倍速 <b id="d3-speedlab">10×</b></label><input type="range" id="d3-speed" min="1" max="30" value="10"/></div><div class="ctl-btn"><button class="run" id="d3-run">发车</button><button class="ghost" id="d3-reset">重置</button></div></div>
+      <div class="msr-strip" id="d3-strip"><i class="msr-wait" style="width:60%">等待 14.6s</i><i class="msr-think" style="width:7%">想</i><i class="msr-type" style="width:33%">吐字 7.9s</i></div>
+      <div class="msr-log" id="d3-log"><span class="sys">时间线已装载：761 个 chunk 按实录毫秒排好。按「发车」开始。</span></div>
+      <div class="readout" id="d3-readout">
+        <span>已用时 <b>0.00s</b></span><span>阶段 <b>—</b></span><span>瞬时吐字 <b>—</b> t/s</span><span>聚合速度 <b>—</b> t/s</span><span>累计 <b>0</b> tok</span>
+      </div>
+    </div>
+    <div class="demo-foot">确定性：[毫秒，类型，长度] 三元组逐块照抄实录（count-1 与 bigctx-1 两组），瞬时速度按最近 500ms 窗口内的 chunk 折算，均为重放算术、无随机。值得看的坑：切到 bigctx-1 再看瞬时速度——上下文长了 6,600 tok，首发反而更短（6.37s vs 14.65s，见 03 章）；瞬时吐字速度两条线几乎一样。</div>
+  </div>
+  <div class="pull"><b>经典追问：Artificial Analysis 那类榜单的「Output Speed」用的是哪个？</b>答案藏在它自己的口径原文里：「output tokens, including reasoning tokens, received per second over <b>a request's full duration</b>, from sending the request to receiving the final token」——按全程聚合，且把 reasoning token 算进分子。也就是说榜单测的是聚合速度（还叠加了它自己的网络位置与并发状态）。这没有错，但当你拿它对比「自己实测的 79 t/s」时，比的其实是两个物种：一个含等待的全程均速，一个吐字期瞬时速度。<b>拿不同口径的数字吵架，是 token/s 争论的一半来源。</b></div>
+</div>
+</article>
+
+<article class="chapter" id="ch3">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>03</b>PREFILL</div>
+  <div class="ch-title"><h2>读比写快：prefill 并排搬</h2><p>首发延迟的大头是 prefill——把你的上下文一口气读完。它是并行计算问题；而吐字是串行搬运问题。两副脾气，两个瓶颈，所以「读 6,600 个 token 只要多 2 秒，写 660 个 token 反而要 8 秒」。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">互动 03 里藏着一个反直觉的对比：bigctx-1 的提示词塞了 12,000 字符的资料（usage 显示 <b>prompt_tokens = 6,646</b>），TTFT 只有 6.37s；count-1 什么资料都没带（41 tok），TTFT 却是 14.65s。读 6,600 个 token 竟然比读 41 个还快？先把当夜四发同提示词的 TTFT 摆上桌：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>发次</th><th>提示词</th><th>prompt_tokens</th><th>TTFT（首 chunk）</th><th>备注</th></tr></thead>
+    <tbody>
+      <tr><td class="num">count-1</td><td>数到 300</td><td class="num">41</td><td class="num">14.65s</td><td>当晚第一发，渠道正在「热身」</td></tr>
+      <tr><td class="num">count-3</td><td>数到 300</td><td class="num">41</td><td class="num">4.26s</td><td>同提示词第三发</td></tr>
+      <tr><td class="num">count-4</td><td>数到 300</td><td class="num">41</td><td class="num">5.20s</td><td>同提示词第四发</td></tr>
+      <tr><td class="num">bigctx-1</td><td>资料+数到 300</td><td class="num">6,646</td><td class="num">6.37s</td><td>多了 6,605 tok，TTFT 只多 2.1s</td></tr>
+    </tbody>
+  </table></div>
+  <p>同一条提示词，四发首发延迟从 4.3 秒到 14.7 秒——<b>差 3.4 倍</b>。这说明 TTFT 里有一大块根本不是计算，是渠道当时的排队与路由状态（「热身」、并发余量、当夜渠道心情）。这也回答了「为什么别人实测的速度和你的不一样」的第一半：单发样本撞上的是<b>排队状态</b>，不是模型能力。</p>
+  <figure class="fig"><div class="frame"><div class="screen-img"><img src="assets/prefill.webp" alt="并行读入与逐字誊写插画" loading="lazy"/></div></div>
+  <figcaption><span><b>FIG. B</b> 读是并排搬，写是挨个吐。插画经画境 MCP 生成，不是实测界面。</span><span>GPT 系模型</span></figcaption></figure>
+  <h3>03.1 · prefill 的斜率：每 token 约 0.3 毫秒</h3>
+  <p>排队噪声减掉之后，prefill 自身的斜率露出来了：bigctx-1 比 count-3 多读 6,605 tok，TTFT 多 (6.37−4.26)s &asymp; 2.1s，折算 <b>&asymp; 0.32 ms/token，即约 3,100 tok/s 的读入速度</b>（单发样本，量级参考）。为什么读这么快、写那么慢？因为 prefill 把你所有 token <b>并排</b>送进矩阵乘法——一次算几百上千个位置的输出，GPU 的算力单元吃满；而 decode 一次只算一个位置（下一章讲它慢在哪）。kipply 那篇被引用最多的《Transformer Inference Arithmetic》把这个分界点算得很清楚：A100 时代算力与带宽的比值约 208，意味着 batch 里 token 数超过这个量级，计算才成为瓶颈——prefill 正是把 batch 维度撑到 208+ 的那件事。</p>
+  <p>大上下文的代价可以从你自己的日志里直接读出来。gpt-6.1-sol 的 1,328 条真实请求按输入长度分桶：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>输入长度</th><th>样本数</th><th>TTFT 中位</th><th>TTFT p90</th><th>解码速度中位</th></tr></thead>
+    <tbody>
+      <tr><td class="num">2 万–4 万 tok</td><td class="num">74</td><td class="num">7.4s</td><td class="num">14.2s</td><td class="num">51.5 t/s</td></tr>
+      <tr><td class="num">4 万–8 万 tok</td><td class="num">248</td><td class="num">9.8s</td><td class="num">49.4s</td><td class="num">48.7 t/s</td></tr>
+      <tr><td class="num">8 万–15 万 tok</td><td class="num">420</td><td class="num">21.9s</td><td class="num">227s</td><td class="num">48.8 t/s</td></tr>
+      <tr><td class="num">15 万 tok 以上</td><td class="num">586</td><td class="num">35.4s</td><td class="num">250s</td><td class="num">41.8 t/s</td></tr>
+    </tbody>
+  </table></div>
+  <p>两件事同时发生：TTFT 随输入近似线性涨（20k 桶 7.4s → 150k+ 桶 35.4s，斜率与我们手算的 0.3ms/tok 量级一致）；而<b>解码速度也在掉</b>——51.5 降到 41.8 t/s。原因藏在 KV cache：每吐一个字，注意力都要回头翻一遍全部历史，历史越长翻得越慢。缓存命中率倒是很高（80k–150k 桶 99.8% 的请求命中了 cache_read），命中样本的中位 TTFT 21.8s，而未命中样本只有 1 条（45.0s）——样本少到没法下结论，只能如实记账：你的工作负载里缓存几乎是必中，<b>省下的那一大笔 prefill 已经被系统悄悄免了单</b>。</p>
+  <h3>03.2 · KV cache：按 token 收房租的仓库</h3>
+  <p>KV cache 是 prefill 留下的「已读笔记」：每个 token 在每一层都要存 K、V 两组向量，公式是 <b>2 × 层数 × kv_heads × head_dim × 每元素字节数</b>。代入真实模型（Together AI 的 KV cache 技术博客给的算例，原文照抄）：Llama-3-8B 是「2 × 32 × 8 × 128 × 2 = 131,072 bytes, or 0.125 MiB per token」；而 70B 那行是 0.3125 MiB/token——128k 上下文吃满就是 40 GiB。Llama-2-7B 那一代还没有 GQA（分组查询注意力），32 个 kv head 全开，512 KB/token，长上下文根本租不起。互动 04 把这间仓库的账算给你看：</p>
+  <div class="demo" id="d4">
+    <div class="demo-head"><span class="demo-tag">互动 04</span><span class="demo-title">KV 仓库 · 每 token 的房租<span class="hint">换模型、拖上下文，看显存还剩多少</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d4-model"><button class="chip on" data-l="32" data-h="32" data-d="128">Llama-2-7B（MHA）</button><button class="chip" data-l="32" data-h="8" data-d="128">Llama-3-8B（GQA）</button><button class="chip" data-l="80" data-h="8" data-d="128">70B（GQA）</button></div>
+      <div class="controls">
+        <div class="ctl"><label>上下文长度 <b id="d4-ctxlab">32,000 tok</b></label><input type="range" id="d4-ctx" min="0" max="10" value="4"/></div>
+        <div class="ctl"><label>精度 <b id="d4-quantlab">fp16（2 字节）</b></label><input type="range" id="d4-quant" min="0" max="2" value="0"/></div>
+      </div>
+      <div class="kv-grid" id="d4-grid"></div>
+    </div>
+    <div class="demo-foot">确定性：每 token 字节 = 2 × 层数 × kv_heads × head_dim × 元素字节数，预设与算例来自 Together AI 博客原文（8B=131,072B/tok、70B=0.3125MiB/tok、Llama-2-7B=512KB/tok）；「H100 80GB 占比」按 80GiB 整数算。值得看的坑：把 70B 拖到 128k 再切回 fp16——40GiB 的房租正好吃掉半张卡；同一根滑杆切到 int8，房租立刻减半——KV 量化是长上下文的第一根救命稻草。</div>
+  </div>
+  <div class="pull"><b>经典追问：既然缓存几乎必中，为什么大上下文的 TTFT 还是从 7.4s 涨到 35.4s？</b>因为缓存免的是「重算」，不免「重搬」。前缀缓存让模型不必重新做那 35.4 秒里的矩阵乘法，但注意力在解码时仍要把不断增长的 KV 逐层过一遍（这正是解码速度从 51.5 掉到 41.8 的原因），而 TTFT 里还有排队、路由、思考 token 的起笔时间（见 06 章）。缓存是打折，不是免单——<b>把「命中缓存」当成「长上下文零成本」，是 agent 工程里最常见的乐观偏差。</b></div>
+</div>
+</article>
+
+<article class="chapter" id="ch4">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>04</b>CEILING</div>
+  <div class="ch-title"><h2>写的天花板：带宽 ÷ 字节数</h2><p>decode 一次只算一个 token，却要把全部权重从显存里搬一遍——速度上限不归算力管，归显存带宽管。70B 模型在 A100 上的理论单流天花板，只有 14 t/s。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">为什么 decode 慢？自回归生成的每一步都只有<b>一个</b>新 token 参与计算，但为了算出它，整个模型的全部权重都要从显存里读一遍、过一遍。kipply 的原文把这笔账写得很直白：「There is 2&middot;P because we need to pass all the parameters through the memory, and each parameter is two bytes」——fp16 下每个 token 要搬 2P 字节权重，做 2P 次 FLOP，算术强度正好是 <b>1 FLOP/byte</b>，比 GPU 转入「计算受限」的临界点低了约两个数量级。算力再富裕也用不上，因为瓶颈在搬运。</p>
+  <p>于是单流解码的天花板有了一个惊人地好算的公式：<b>速度上限 &asymp; 显存带宽 ÷ 权重字节数</b>。UncoverAlpha 用它算了 70B fp16（&asymp;140GB）这道例题（原文三句照抄）：「a 70B parameter model in FP16 is ~140GB of weights」「On an H100 with 3.35 TB/s of bandwidth, the theoretical single-user decode ceiling is about 3,350/140 = 24 tokens per second」「On an A100 with 2 TB/s, it's about 14 tokens per second」。注意这是<b>理论上限</b>——真实系统要扣掉 KV 读写、激活、碎片，实际会低于这条线。互动 05 把这道除法做成计算器：</p>
+  <div class="demo" id="d5">
+    <div class="demo-head"><span class="demo-tag">互动 05</span><span class="demo-title">带宽天花板 · 一道除法算到底<span class="hint">换硬件、换模型、换精度，看单流上限</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d5-hw"><button class="chip on" data-bw="2039">A100 80GB（2,039 GB/s）</button><button class="chip" data-bw="3350">H100 SXM（3,350 GB/s）</button><button class="chip" data-bw="1008">RTX 4090（1,008 GB/s）</button><button class="chip" data-bw="400">M2 Max（400 GB/s）</button><button class="chip" data-bw="76.8">DDR5-4800 双通道（76.8 GB/s）</button></div>
+      <div class="controls">
+        <div class="ctl"><label>模型规模 <b id="d5-plab">70B</b></label><input type="range" id="d5-p" min="0" max="4" value="2"/></div>
+        <div class="ctl"><label>权重精度 <b id="d5-qlab">fp16（2B/参数）</b></label><input type="range" id="d5-q" min="0" max="2" value="0"/></div>
+      </div>
+      <div class="readout" id="d5-readout"></div>
+      <p class="hintline">第二行给出「你的 batch 离算力临界点还有多远」：A100 时代临界 batch &asymp; 208（kipply 实测口径），batch 越大越接近「计算受限」，单流上限公式随之失效——这正是第五章 batch 的入口。</p>
+    </div>
+    <div class="demo-foot">确定性：上限 = 带宽 ÷ (参数量 × 每参数字节)，五档带宽全部来自官方页面/官方 datasheet（A100 2,039、H100 3.35TB/s、4090 1,008GB/s、M2 Max 400、DDR5-4800 双通道 76.8）；70B/405B 预设与 24/14 t/s 算例来自 UncoverAlpha 原文。值得看的坑：切到 DDR5 双通道跑 7B int4——你家用 CPU 跑本地模型的真实天花板大概就是十几 t/s，和社区实测一致；这不是软件不行，是内存带宽就这么多。</div>
+  </div>
+  <h3>04.1 · 抢跑：speculative decoding 的搭车逻辑</h3>
+  <p>带宽天花板有一扇后门：让一个便宜的小模型先猜出接下来 &gamma; 个 token，大模型一次前向<b>并行验证</b>这串草稿——猜对的直接上车，猜错的从错处重算。因为验证 k 个 token 的一次前向和验证 1 个的成本几乎一样（还是那一遍权重搬运），猜对率够高就白赚。Leviathan et al.（Google, ICML 2023）给出了精确的期望公式（原文）：期望每步产出 <b>E(#generated tokens) = (1&minus;&alpha;<sup>&gamma;+1</sup>)/(1&minus;&alpha;)</b>，其中 &alpha; 是草稿接受率；加速上界是 <b>(1&minus;&alpha;<sup>&gamma;+1</sup>)/((1&minus;&alpha;)(&gamma;c+1))</b>，c 是草稿模型与大模型的速度比。同一篇的实测：「a 2X-3X acceleration」，DeepMind 独立发表的同类方案在 Chinchilla 70B 上「2-2.5x decoding speedup」。DeepSeek-V3 更进一步：训练时就带一个 Multi-Token Prediction 模块，论文明说可当草稿器用，「the acceptance rate of the second token prediction ranges between 85% and 90%」，换来「1.8 times TPS」。互动 06 把公式转成旋钮：</p>
+  <div class="demo" id="d6">
+    <div class="demo-head"><span class="demo-tag">互动 06</span><span class="demo-title">草稿验收台 · &alpha; 与 &gamma; 的博弈<span class="hint">调接受率和草稿长度，看加速公式实算</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d6-preset"><button class="chip" data-a="0.875" data-g="1" data-c="0.05">DeepSeek-V3 MTP（&alpha;&asymp;87.5%，实报 1.8×）</button><button class="chip" data-a="0.75" data-g="4" data-c="0.15">论文甜点（&alpha;=0.75，&gamma;=4）</button><button class="chip" data-a="0.2" data-g="3" data-c="0.3">烂草稿（bigram，&alpha;&asymp;0.2）</button></div>
+      <div class="controls">
+        <div class="ctl"><label>草稿接受率 &alpha; <b id="d6-alab">0.75</b></label><input type="range" id="d6-a" min="1" max="95" value="75"/></div>
+        <div class="ctl"><label>草稿长度 &gamma; <b id="d6-glab">4</b></label><input type="range" id="d6-g" min="1" max="6" value="4"/></div>
+        <div class="ctl"><label>草稿成本比 c <b id="d6-clab">0.15×</b></label><input type="range" id="d6-c" min="1" max="50" value="15"/></div>
+      </div>
+      <div class="readout" id="d6-readout"></div>
+    </div>
+    <div class="demo-foot">确定性：E = (1&minus;&alpha;<sup>&gamma;+1</sup>)/(1&minus;&alpha;)，加速 = E ÷ (&gamma;c+1)，即 Leviathan et al. Theorem 3.8 原式逐字实算，无任何拟合。值得看的坑：把 &alpha; 拖到 0.2（烂草稿），&gamma; 越大反而越亏——白验一串错 token 还付了 c 的草稿成本；再拖回 0.875 感受 DeepSeek 那颗 MTP 头为什么值 1.8×。公式成立的隐含前提：验证与草稿严格同分布（speculative sampling 保证输出与目标模型一致），所以它不改变回答内容，只改变等待。</div>
+  </div>
+  <div class="pull"><b>经典追问：既然解码慢在搬权重，为什么堆算力没用？</b>把 A100 换成十倍算力的卡，单流解码几乎不变——瓶颈不是「算不动」，是「搬不满」。每一步只有 1 个 token 的活儿，却要动 2P 字节的数据，算术强度 1 FLOP/byte 离临界点差两个数量级，算力单元大部分时间在等数据到位。两条正路因此只有两条：<b>把 batch 堆大</b>，让同一遍权重搬运服务更多人（下一章）；或<b>让每个搬运周期多产出 token</b>，草稿验证一次验 k 个（本章）。所有「推理加速」的文章，翻到底都落在这两句话上。</div>
+</div>
+</article>
+
+<article class="chapter" id="ch5">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>05</b>BATCH</div>
+  <div class="ch-title"><h2>人多力量大：batch 的交换律</h2><p>单流 45 t/s 的模型，服务端敢标 3,000 t/s——差额全靠 batch。批处理把吞吐抬高一个数量级，代价悄悄记在每个人的首发延迟上。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">上一章说过，batch 是打破带宽天花板的第一条路：一个 token 搬一遍权重太亏，那就让几十上百个请求的 token <b>搭同一班车</b>——权重还是那遍搬运，算力单元却终于吃饱。你的日志里早有这条线索：dsh 那台 deepseek-v4.1-flash 单发解码中位 188 t/s，而官方宣传口径从来按聚合吞吐计——两个数字差着一个 batch 维度。业界两次著名的提升都发生在「怎么组班」上：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>方案</th><th>组班方式</th><th>关键数字（原文）</th><th>代价</th></tr></thead>
+    <tbody>
+      <tr><td><b>静态 batching</b></td><td>攒一批、一起跑到全部结束，短请求陪跑长请求</td><td class="num">Anyscale 称之为 "static batching, because the size of the batch remains constant until the inference is complete"</td><td>GPU 大量空转，短请求被长请求拖死</td></tr>
+      <tr><td><b>Orca 迭代级调度</b></td><td>每生成一步（iteration）都重新组班，新请求随时上车、完成随时下车</td><td class="num">OSDI'22 论文摘要：对 FasterTransformer "36.9&times; throughput improvement"</td><td>调度器复杂度与公平性策略</td></tr>
+      <tr><td><b>vLLM 连续 batching + PagedAttention</b></td><td>迭代级调度 + 显存分页，KV cache 碎片几乎归零</td><td class="num">Anyscale 实测：单张 A100 40GB、OPT-13B，"23x throughput"，其中纯连续 batching 贡献 "8x"</td><td>首发延迟随负载波动</td></tr>
+    </tbody>
+  </table></div>
+  <p>注意 Anyscale 那个 23&times; 的成色：它是对「朴素 HuggingFace 静态 batching」基线的总提升，其中<b>连续 batching 单项是 8&times;</b>，剩下是 PagedAttention 的显存账。引用时把 23&times; 说成「连续 batching 的功劳」，就把两项账记混了。但无论怎么记账，结论都指向同一件事：<b>你享受的高吞吐，是所有并发请求一起拼出来的</b>——batch 越满，系统总产出越高，而每个请求自己的速度（TTFT、瞬时吐字）只维持不变甚至变差。这就是「服务器标称 3,000 t/s」与「你单发实测 45 t/s」能同时为真的原因：分子不同，一个除以了所有人，一个只有你自己。</p>
+  <figure class="fig"><div class="frame"><div class="screen-img"><img src="assets/batching.webp" alt="流水线装货与质检秒表插画" loading="lazy"/></div></div>
+  <figcaption><span><b>FIG. C</b> 同一趟搬运，装了更多人的货。插画经画境 MCP 生成，不是实测界面。</span><span>GPT 系模型</span></figcaption></figure>
+  <div class="demo" id="d7">
+    <div class="demo-head"><span class="demo-tag">互动 07</span><span class="demo-title">排队模拟器 · 静态班 vs 连续班<span class="hint">8 个请求进站，看两种调度怎么发车</span></span></div>
+    <div class="demo-body">
+      <div class="controls"><div class="ctl-btn"><button class="run" id="d7-run">进站发车</button><button class="ghost" id="d7-reset">重置</button></div>
+      <div class="ctl"><label>服务容量 <b id="d7-caplab">1,000 tok/s</b></label><input type="range" id="d7-cap" min="1" max="4" value="2"/></div></div>
+      <div class="qgrid">
+        <div class="qcard"><h5>静态 batching（攒 4 个一起跑）</h5><div id="d7-static"></div></div>
+        <div class="qcard"><h5>连续 batching（随时上下车）</h5><div id="d7-cont"></div></div>
+      </div>
+      <div class="readout" id="d7-readout"></div>
+    </div>
+    <div class="demo-foot">确定性：8 个请求的到达时刻、输出长度（80–320 tok）全部写死；容量按 tok/s 摊给在车请求；静态班攒满 4 个才发车，连续班每步重排。无随机，可重置重放。值得看的坑：R1 明明 T+0 到达，静态班却让它等到 T+6 凑满 4 个才上车——「短请求陪跑」的直观形态；连续班人人即到即上，代价藏在「运行」时长里：每个在车请求分到的速率被摊薄，忙时照样变慢——吞吐与个体节奏的交换律，把容量滑杆拖到 500 再看一遍更明显。</div>
+  </div>
+  <div class="pull"><b>经典追问：为什么厂商不把 batch 调小，让每个人的 TTFT 都好看？</b>因为那是用真金白银换的。batch 从 32 降到 4，单请求 TTFT 或许降三成，但同样一张卡的总产出掉到零头——云端推理是按卡算成本的，空转的算力单元就是空转的房租。所以工程上的折中长这样：<b>交互产品掐 TTFT（错峰、预留算力、把你的请求优先上早期车），批处理产品掐吞吐（攒大班、拉满卡）</b>。你拿到哪个，取决于你的产品线把哪条指标写进了 SLO——这正是「同一个模型，不同渠道速度不同」的第三半原因（前两半：排队状态与渠道自身网络位置）。</div>
+</div>
+</article>
+
+<article class="chapter" id="ch6">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>06</b>LEDGER</div>
+  <div class="ch-title"><h2>看不见的 token：reasoning 账本</h2><p>思考型模型的思考不流进你的屏幕，却流进计时器和账单。当夜实测里最戏剧性的一发：898 个隐形 token 烧穿全部输出预算，正文一个字没吐。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">发布当晚第三发实测，提示词里明确写了「不要思考过程」。模型照想不误：返回的 usage 显示 <b>completion_tokens = 900</b>——正好是 max_tokens 上限，其中 <b>reasoning_tokens = 898</b>，可见输出 0 个 token。整条预算被思考烧穿，正文一个字没吐。OpenAI 官方文档对这类 token 的定义（原文）：「While reasoning tokens are not visible via the API, they still occupy space in the model's context window and <b>are billed as output tokens</b>」——不可见、占上下文、按输出计费，三样全占。</p>
+  <figure class="fig"><div class="frame"><div class="screen-img"><img src="assets/ledger.webp" alt="审计台账本与放大镜插画" loading="lazy"/></div></div>
+  <figcaption><span><b>FIG. D</b> 台账右页密密麻麻，给用户看的那一栏几乎空白。插画经画境 MCP 生成，不是实测界面。</span><span>GPT 系模型</span></figcaption></figure>
+  <p>这类 token 对速度的影响是双重的。其一，<b>计时</b>：思考流经 reasoning delta 通道到达（你网关日志里 first_token_ms 按首个 text/reasoning/tool delta 记账——dsh 的 event-projection.ts:167 原文：「true for a non-empty text, <b>reasoning</b>, or Tool-call delta」），所以「首 token 前」的等待里有一部分其实是模型已经在吐字，只是吐的不是给你的字。其二，<b>分母</b>：Artificial Analysis 的 Output Speed 口径把 reasoning token 算进分子、把全程算进分母（02 章引过原文），于是同一个模型「想多想少」直接改写榜单排名。Artificial Analysis 对 o1-preview 的那句点评给过量化：「the model generating ~5.9x more output tokens (incl. reasoning tokens)」——多 5.9 倍的隐形 token，账单也按 6 倍走。</p>
+  <p>你的日志把这个现象放大到了肉眼可见的尺度。dsh 会话（deepseek-v4.1-flash-1017，思考型，1,388 条）与 codex 会话（gpt-6.1/6.2-sol）对比：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>模型（数据源）</th><th>样本</th><th>输入中位</th><th>TTFT 中位</th><th>解码中位</th><th>聚合中位</th><th>首 token 占全程</th></tr></thead>
+    <tbody>
+      <tr><td>deepseek-v4.1-flash（dsh）</td><td class="num">1,364</td><td class="num">1,048 tok</td><td class="num">17.7s</td><td class="num">188.0 t/s</td><td class="num">18.4 t/s</td><td class="num">90.1%</td></tr>
+      <tr><td>gpt-6.1-sol（codex）</td><td class="num">1,328</td><td class="num">138,190 tok</td><td class="num">22.6s</td><td class="num">45.3 t/s</td><td class="num">15.4 t/s</td><td class="num">61.1%</td></tr>
+      <tr><td>gpt-6.2-sol（codex）</td><td class="num">237</td><td class="num">95,881 tok</td><td class="num">8.7s</td><td class="num">48.9 t/s</td><td class="num">21.4 t/s</td><td class="num">49.1%</td></tr>
+      <tr><td>kimi-k3.1-pro（codex）</td><td class="num">20</td><td class="num">868 tok</td><td class="num">14.9s</td><td class="num">73.5 t/s</td><td class="num">13.9 t/s</td><td class="num">81.1%</td></tr>
+    </tbody>
+  </table></div>
+  <p>dsh 那一行的形状值得盯三秒：输入中位只有 1,048 tok——prefill 几乎不耗时；解码 188 t/s，是表里最快的吐字手；可 <b>90.1% 的墙钟时间花在首个 delta 之前</b>，聚合速度被摊薄到 18.4 t/s。那 17.7 秒的中位首发里，装着排队、路由，和一批我们无法从日志里逐个点数的思考 token——它们真实存在、真实计时、真实计费，只是在「吐字速度」这个指标里隐形。互动 08 给这批隐形墨水立一本账：</p>
+  <div class="demo" id="d8">
+    <div class="demo-head"><span class="demo-tag">互动 08</span><span class="demo-title">隐形账本 · 有效速度 = 可见 ÷ 全程<span class="hint">拖隐形 token 数，看「有效 t/s」怎么塌</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d8-preset"><button class="chip" data-r="0" data-v="720" data-t="5.2">count-4（R=51，V=669）</button><button class="chip" data-r="898" data-v="0" data-t="5.0">count-2（R=898，V=0）</button><button class="chip" data-r="1500" data-v="415" data-t="17.7">dsh 中位形状</button></div>
+      <div class="controls">
+        <div class="ctl"><label>隐形 reasoning <b id="d8-rlab">900 tok</b></label><input type="range" id="d8-r" min="0" max="2000" value="900"/></div>
+        <div class="ctl"><label>可见输出 <b id="d8-vlab">100 tok</b></label><input type="range" id="d8-v" min="0" max="1200" value="100"/></div>
+        <div class="ctl"><label>TTFT（排队+读入）<b id="d8-tlab">5.0s</b></label><input type="range" id="d8-t" min="1" max="30" value="5"/></div>
+        <div class="ctl"><label>吐字速度 <b id="d8-slab">79 t/s</b></label><input type="range" id="d8-s" min="20" max="200" value="79"/></div>
+      </div>
+      <div class="readout" id="d8-readout"></div>
+    </div>
+    <div class="demo-foot">确定性：全程 = TTFT + (V+R) ÷ 速度，有效速度 = V ÷ 全程，两式逐项实算；三个预设直接照抄当晚实测（count-4：ct=720/rt=51；count-2：ct=900/rt=898/V=0；dsh 行为其中位形状示意）。值得看的坑：V 拖到 0——有效速度归零，但「吐字速度」读数依然高得体面：没有可见产出的请求，速度指标可以是漂亮的。</div>
+  </div>
+  <div class="pull"><b>经典追问：能不能让它别想，或者把思考藏进上下文不计时？</b>两问都有人试过，两问都撞墙。第一问，当夜第三发就是答案：提示词写明「不要思考过程」，reasoning_tokens 照样 898——思考与否是模型策略，不是用户开关（部分接口提供 thinking 开关，但默认行为不由提示词决定）。第二问，官方口径已经把路堵死：reasoning「occupy space in the model's context window and are billed as output tokens」——它们就住在上下文里，你下一轮甚至还要为它们付输入费。唯一的正路是<b>把它们记进账本</b>：读 usage 的 reasoning_tokens 字段（OpenAI 官方定义句：「The number of tokens that were used for reasoning」），对用户报「有效速度」，对自己报「含思考速度」，两本账都摊开。</p></div>
+</div>
+</article>
+
+<article class="chapter" id="ch7">
+<div class="ch-head">
+  <div class="ch-num">CHAPTER<b>07</b>METER</div>
+  <div class="ch-title"><h2>自己掐表：方法论与渠道墓地</h2><p>测量学的规矩在这里全部适用：多跑、取中位数、报百分位、扔掉热身、交叉验证两个计数器。外加一条 token/s 特有的：识别假流。</p></div>
+</div>
+<div class="ch-body">
+  <p class="lede-no">先把当夜 16 发探针的结果原样摆上桌——这是本章所有方法论的存在理由：</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>渠道（昵称）</th><th>模型</th><th>结果</th><th>原样报错</th></tr></thead>
+    <tbody>
+      <tr><td>kuaipao</td><td>glm-5.3-flash</td><td class="ok">✓ 活（全程 7 发）</td><td>—</td></tr>
+      <tr><td>sun</td><td>deepseek-v4-pro</td><td class="warn">HTTP 520</td><td>error code: 520</td></tr>
+      <tr><td>elysiver / hkai / relay / x666 / fengshao</td><td>deepseek / glm 系</td><td class="warn">HTTP 503</td><td>「暂无可用渠道提供模型」/ model_not_found</td></tr>
+      <tr><td>ikun / tryanotherone / oai2api / v-api / starysp</td><td>各系</td><td class="warn">HTTP 401</td><td>Invalid token</td></tr>
+      <tr><td>fengwind</td><td>deepseek-v4-flash</td><td class="warn">HTTP 503</td><td>Gateway attempt budget is exhausted</td></tr>
+      <tr><td>hybgzs</td><td>glm-5.3-flash[1M]</td><td class="warn">HTTP 403</td><td>访问已被拦截（WAF）</td></tr>
+      <tr><td>42w / maoyulin</td><td>grok / kimi 系</td><td class="warn">SSL EOF</td><td>tlsv1 alert internal error（需代理，当晚 7890 未开）</td></tr>
+      <tr><td>AR-26710</td><td>qwen3.8-max</td><td class="warn">超时</td><td>connect timeout 40s</td></tr>
+    </tbody>
+  </table></div>
+  <p>16 发探针，1 发活着。<b>渠道死活本身就是测速的第一号变量</b>——你昨天测的 45 t/s 和今天测的 31 t/s，可能根本不是同一个后端在回答。所以任何正经的测速报告，第一行应该是日期、渠道、模型名与探针状态，而不是速度本身。当天夜里连发 7 发之后，kuaipao 还给了第 8 发一个 403（WAF 掐人）——测速本身会惊动渠道，这也是样本要适可而止的原因。</p>
+  <h3>07.1 · 掐表的五条规矩</h3>
+  <p><b>① 分段，不要全程。</b>只报一个全程平均 token/s，等于把排队、读入、思考、吐字搅成一锅。至少拆成 TTFT 与解码段：TTFT = 首 delta 时刻，解码速度 = usage.completion_tokens ÷ (末 delta − 首 delta)。本篇 count-1 的三个速度（31.5 / 79.3 / 84.3）就是这三段。<b>② 多跑，取中位数，报 p10/p90。</b>同一提示词四发首发差 3.4 倍，单发样本毫无意义；「中位数 + 两端百分位」才描述得了排队抖动的形状。<b>③ 扔掉热身。</b>第一发往往撞上连接建立、路由选择、服务端缓存未热，count-1 的 14.65s 与 count-3 的 4.26s 就是同一请求的热身差——至少扔一发再开始计数。<b>④ 交叉验证计数器。</b>chunk 计数与 usage 对账（互动 02 的 761≠766），对不上要能解释差额来源；账单块的空 choices 是必然出现的。<b>⑤ 声明口径。</b>reasoning 算不算、缓存命中与否、并发状态、代理与否——每一个都改写数字。没有口径声明的 token/s，只是社交货币。</p>
+  <h3>07.2 · 识别假流：间隔的形状会说话</h3>
+  <p>有一种「快」是伪造的：中间层先拿到完整回复，再按固定节奏匀速吐给你（开源代理里甚至有现成的 <code>fake-</code> 前缀机制，README 原文：「先获取完整回复，再模拟流式分段发送」；Vercel AI SDK 官方的 smoothStream 也提供同款平滑，默认 delayInMs: 10）。真流的间隔是<b>突发</b>的——GPU 一口气算出一串再一起 flush，网络一抖又静默半秒；假流的间隔是<b>均匀</b>的——定时器说了算。当夜 count-1 的可见吐字段给了真流的指纹：62% 的相邻间隔为 0ms，p90 只有 48ms，最长 668ms；而匀速假流的间隔是清一色的 10ms。互动 09 用间隔直方图把两种形状摆在一起：</p>
+  <div class="demo" id="d9">
+    <div class="demo-head"><span class="demo-tag">互动 09</span><span class="demo-title">假流检测器 · 间隔形状指纹<span class="hint">真流突发，假流均匀——直方图一眼分辨</span></span></div>
+    <div class="demo-body">
+      <div class="chip-row" id="d9-src"><button class="chip on" data-src="real">真流（count-1 实录间隔）</button><button class="chip" data-src="fake">匀速假流（smoothStream 10ms）</button><button class="chip" data-src="mixed">先真后假（缓冲一段再匀速）</button></div>
+      <div class="hist" id="d9-hist"></div>
+      <div class="readout" id="d9-readout"></div>
+    </div>
+    <div class="demo-foot">确定性：真流间隔逐个照抄 count-1 可见段的 663 个实录间隔；假流按 Vercel smoothStream 默认 delayInMs=10 合成；「先真后假」= 前 60 个实录间隔 + 后段匀速，模拟缓冲型中间层。检测口径：零间隔占比与 p90/中位比，两个都是重放统计。值得看的坑：切「先真后假」——前段 burst 与后段等距在直方图上泾渭分明，这就是「网关把整段攒完再匀速吐」的 X 光片。</div>
+  </div>
+  <div class="pull"><b>经典追问：测速脚本到底长什么样？</b>本篇仓库 verify/meter.py 一共 90 行，核心不到 40：流式请求 + 逐行读 SSE + 每个内容 delta 记 perf_counter 时间戳 + 结束读 usage。三个速度三行算完，时间线存成 JSON 供重放。它没有用任何测速框架——因为值得写的逻辑就这么多，剩下的都是本章那五条纪律。你可以直接把它指向自己的渠道复用（换 BASE/KEY/MODEL 三个常量），跑出来的 timelines.json 就能喂给互动 03 的计速器重放。</div>
+</div>
+</article>
+
+<section class="epilogue" id="cheat">
+  <h2>速查卡 · 如果只带走七句</h2>
+  <div class="rules">
+    <div class="rule"><b>METER 01 · token 不是字</b><p>GLM 实测：中文 0.89 字/token、英文 0.47 字符/token、代码 1.95 字符/token。所有速度与账单都以它为单位，先对汇率，再谈快慢。</p></div>
+    <div class="rule"><b>METER 02 · 一个速度不是三个速度</b><p>TTFT 答等多久，生成速度答吐字多快，聚合速度答总共多久——同一条请求 31.5 / 79.3 / 84.3 t/s 同时为真。报数字必须带口径。</p></div>
+    <div class="rule"><b>METER 03 · 读比写快</b><p>prefill 并排搬（实测约 3,100 tok/s 读入），decode 挨个吐。TTFT 的大头是排队加读入，而排队同提示词四发能差 3.4 倍——单发样本没有发言权。</p></div>
+    <div class="rule"><b>METER 04 · 写的天花板 = 带宽 ÷ 字节数</b><p>70B fp16 在 A100 上 14 t/s、H100 上 24 t/s，一道除法算尽。堆算力没用，堆 batch 或让草稿模型抢跑才有用（speculative decoding 实测 2–3×，DeepSeek MTP 1.8×）。</p></div>
+    <div class="rule"><b>METER 05 · 吞吐是个人的，batch 是大家的</b><p>连续 batching 让总吞吐 8×（Anyscale，另有 PagedAttention 的账），但你的 TTFT 与瞬时吐字不受益——标称 3,000 t/s 与单发 45 t/s 同时为真。</p></div>
+    <div class="rule"><b>METER 06 · 看不见的 token 照计时照计费</b><p>reasoning token 不可见、占上下文、按输出计费（官方原文）。当夜一发 898 个隐形 token 烧穿 900 上限、可见输出为零——没有可见产出的请求，速度指标照样漂亮。</p></div>
+    <div class="rule"><b>METER 07 · 自己掐表：分段、多跑、扔热身、对账、声明口径</b><p>TTFT 与解码段分开算；中位数加 p10/p90；至少扔一发热身；chunk 与 usage 双计数器对账；渠道死活（16 发探针只活 1 发）写进报告第一行。</p></div>
+  </div>
+  <p class="lead">这篇的写作过程本身就是一次演示：测速仪第一发撞上 14.65 秒的热身，第三发被思考烧穿预算，第八发被 WAF 403 掐断——每一发都原样进了正文。测速这门手艺的第一课不是跑分，是<b>尊重每一次失败的样本</b>：它们和成功的样本一样，都是这条链路真实性格的一部分。下一个「为什么模型这么慢」的深夜，先分段、再对账、然后才轮到抱怨。</p>
+  <div class="limits"><b>这篇没解决的：</b>单渠道 7 发样本不足以支撑跨渠道排名（那需要同一模型多渠道对照与固定时段复测）；dsh 行 17.7s 首发 TTFT 的内部构成（排队、思考各占多少）只能给出上下界，无法从日志精确分解；假流检测的两个统计量（零间隔占比、p90/中位比）只是指纹不是证明——确定性结论需要拿请求打点对时。</div>
+  <nav class="links"><a href="https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices">Databricks · LLM Inference Performance</a><a href="https://kipp.ly/transformer-inference-arithmetic/">kipply · Transformer Inference Arithmetic</a><a href="https://www.together.ai/blog/kv-cache">Together AI · KV Cache</a><a href="https://www.anyscale.com/blog/continuous-batching-llm-inference">Anyscale · Continuous Batching</a><a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca · OSDI'22</a><a href="https://arxiv.org/abs/2211.17192">Leviathan et al. · Speculative Decoding</a><a href="https://www.nngroup.com/articles/response-times-3-important-limits/">Nielsen · Response Time Limits</a></nav>
+</section>
+
+<footer class="site-foot">
+  <span>造物手记 VOL.23 · 给模型掐秒表</span>
+  <span>7 章 · 9 互动 · 15,287 行日志实测 · 2026.11 · starrysea</span>
+  <span><a href="https://starrysea1412.github.io/agent-borrowed-states/">← VOL.22 借来的状态机</a> · <a href="https://starrysea1412.github.io/makers-notebook/">☰ 全系列目录</a></span>
+</footer>
+<div class="foot-note" style="margin:0 auto 40px;max-width:768px;">
+  标本与口径：速度统计来自本机 cc-switch 网关日志 proxy_request_logs 表 15,287 行（2026-11-01～26，codex_session 与 dsh_session 双源，全部 status 200）；dsh 源 firstTokenTime 口径核对到 deepseek-harness packages/client/ui-chat/src/client/conversation-nodes/event-projection.ts:167（text/reasoning/tool-call delta 均计为首个 token）与 assistant.ts:158；网关 live 路径口径核对到 cc-switch src-tauri/src/proxy/response_processor.rs:385（注释自述「沿用 first_token_ms 的既有近似语义」）。codex_session 行中 1,565 行带 first_token_ms，出自旧版同步实现，其精确测点不可复原，本篇仅将其用于趋势呈现并在此声明。流式实测 7 发（kuaipao · glm-5.3-flash，2026-11-28）含逐 chunk 时间戳时间线，原始数据在仓库 verify/timelines.json。分词汇率由三次真实请求的 usage.prompt_tokens 反推。九段小样为确定性模型：时间线与间隔照抄实录，公式逐字实算，参数摊在明面上。字体为 LXGW 文楷（OFL 许可，见 assets/fonts/OFL.txt）。插图由 GPT 系图像模型生成。
+</div>
+</div>
+<script src="demos.js"></script>
+</body>
+</html>
