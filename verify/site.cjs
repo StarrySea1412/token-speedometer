@@ -17,7 +17,7 @@ const mime={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/jav
       const {port}=server.address();
       const address=process.env.ARTICLE_URL||`http://127.0.0.1:${port}/`;
       assert.equal((await page.goto(address,{waitUntil:'domcontentloaded'})).status(),200);
-      assert.match(await page.title(),/VOL\.23/);
+      assert.match(await page.title(),/VOL\.25/);
       assert.equal(await page.locator('.chapter').count(),7);
       assert.equal(await page.locator('.demo').count(),9);
       // 互动 01：默认渲染 + 切英文
