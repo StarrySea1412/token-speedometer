@@ -399,7 +399,7 @@
 <footer class="site-foot">
   <span>造物手记 VOL.25 · 给模型掐秒表</span>
   <span>7 章 · 9 互动 · 15,287 行日志实测 · 2026.11 · starrysea</span>
-  <span><a href="https://starrysea1412.github.io/agent-borrowed-states/">← VOL.22 借来的状态机</a> · <a href="https://starrysea1412.github.io/makers-notebook/">☰ 全系列目录</a></span>
+  <span><a href="https://starrysea1412.github.io/vol24-skill-mcp/">← VOL.24 把流程接上工具</a> · <a href="https://starrysea1412.github.io/makers-notebook/">☰ 全系列目录</a> · <a href="https://starrysea1412.github.io/branch-confluence/">下一篇 VOL.26 →</a></span>
 </footer>
 <div class="foot-note" style="margin:0 auto 40px;max-width:768px;">
   标本与口径：速度统计来自本机 cc-switch 网关日志 proxy_request_logs 表 15,287 行（2026-11-01～26，codex_session 与 dsh_session 双源，全部 status 200）；dsh 源 firstTokenTime 口径核对到 deepseek-harness packages/client/ui-chat/src/client/conversation-nodes/event-projection.ts:167（text/reasoning/tool-call delta 均计为首个 token）与 assistant.ts:158；网关 live 路径口径核对到 cc-switch src-tauri/src/proxy/response_processor.rs:385（注释自述「沿用 first_token_ms 的既有近似语义」）。codex_session 行中 1,565 行带 first_token_ms，出自旧版同步实现，其精确测点不可复原，本篇仅将其用于趋势呈现并在此声明。流式实测 7 发（kuaipao · glm-5.3-flash，2026-11-28）含逐 chunk 时间戳时间线，原始数据在仓库 verify/timelines.json。分词汇率由三次真实请求的 usage.prompt_tokens 反推。九段小样为确定性模型：时间线与间隔照抄实录，公式逐字实算，参数摊在明面上。字体为 LXGW 文楷（OFL 许可，见 assets/fonts/OFL.txt）。插图由 GPT 系图像模型生成。
